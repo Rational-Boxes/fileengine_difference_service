@@ -63,7 +63,7 @@ def _is_admin(ident) -> bool:
     Either way an admin is someone holding an admin role IN the tenant."""
     if hasattr(ident, "is_admin"):
         return bool(ident.is_admin)
-    return bool({"administrators", "system_admin"} & set(ident.roles or []))
+    return bool({"administrators", "tenant_admin"} & set(ident.roles or []))
 
 
 
@@ -111,7 +111,10 @@ def test_administrators_in_one_tenant_is_not_an_admin_in_another():
     conn = _FakeConn({"ou=alpha,ou=tenants,dc=x": ["administrators"]})
     alpha = tenant_access.roles_in_tenant(conn, cfg, "uid=alice", "alpha")
     beta = tenant_access.roles_in_tenant(conn, cfg, "uid=alice", "beta")
-    assert "system_admin" in alpha          # mapped from `administrators`
+    # `administrators` maps to tenant_admin -- a TENANT admin, never the
+    # core's break-glass system_admin (S12).
+    assert "tenant_admin" in alpha and "system_admin" not in alpha
+    assert _is_admin(ldap_auth.Identity(user="a", roles=alpha))
     assert beta == []                       # and NOT carried into beta
     assert not _is_admin(ldap_auth.Identity(user="a", roles=beta))
 
@@ -332,3 +335,19 @@ def test_without_a_service_base_nothing_extra_is_searched(monkeypatch):
     monkeypatch.setattr(ldap_auth, "Connection", lambda *a, **k: conn)
     ident = _auth_against(ldap_auth, cfg, "nobody", "pw", "alpha")
     assert not ident.authenticated
+
+
+# --- admin-ness after S12 ----------------------------------------------------
+
+def test_a_tenant_admin_is_an_admin_however_the_role_is_spelled():
+    """`administrators` (the group) or `tenant_admin` (the role it maps to);
+    S12 stopped the mapping to system_admin, so neither may depend on it."""
+    assert ldap_auth.Identity(user="a", roles=["administrators"]).is_admin
+    assert ldap_auth.Identity(user="a", roles=["tenant_admin"]).is_admin
+    assert not ldap_auth.Identity(user="a", roles=["users"]).is_admin
+
+
+def test_a_token_carrying_reserved_names_makes_no_admin():
+    claims = {"sub": "alice", "roles": {"alpha": ["users", "system_admin", "tenant_admin"]}}
+    user, roles = tenant_access.scope_claims_to_tenant(claims, "alpha")
+    assert not ldap_auth.Identity(user=user, roles=roles).is_admin
