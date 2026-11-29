@@ -238,6 +238,10 @@ class _Store:
     def resolve(self, token):
         return self._ident if token == "t" else None
 
+    def issued_at(self, token):
+        import time
+        return time.time() if token == "t" else None
+
 
 def test_own_token_is_bound_to_the_tenant_it_was_issued_for():
     ident = ldap_auth.Identity(user="alice", roles=["administrators"],

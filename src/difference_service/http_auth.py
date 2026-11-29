@@ -30,6 +30,7 @@ from typing import Optional, Tuple
 
 from .ldap_auth import Identity, authenticate
 from .token_store import TokenStore
+from . import token_revocation
 
 
 def decode_basic(header_value: str) -> Optional[Tuple[str, str]]:
@@ -87,6 +88,13 @@ def resolve_identity(auth_header: str, tenant: str, config, store: TokenStore,
             # Honour that binding instead of re-stamping the header's tenant,
             # or a token minted for A serves requests against B.
             if tenant and identity.tenant and tenant != identity.tenant:
+                return None
+            # S5 auto_disable: the roles were resolved at login and are never
+            # re-read, so a suspension does not reach a token already issued.
+            # The per-user revocation epoch for its tenant does; the token's
+            # issue time is its iat.
+            if not token_revocation.permits_user(identity.tenant or tenant, identity.user,
+                                                 store.issued_at(token)):
                 return None
             return identity
         if bridge is not None:

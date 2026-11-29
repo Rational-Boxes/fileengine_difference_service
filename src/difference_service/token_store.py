@@ -31,12 +31,21 @@ class TokenStore:
         self.ttl = ttl_seconds
         self._lock = threading.Lock()
         self._tokens: dict[str, tuple[Identity, float]] = {}
+        # When each token was issued: its ``iat`` for the S5 revocation epoch.
+        self._issued: dict[str, float] = {}
 
     def issue(self, identity: Identity) -> str:
         token = secrets.token_urlsafe(32)
+        now = time.time()
         with self._lock:
-            self._tokens[token] = (identity, time.time() + self.ttl)
+            self._tokens[token] = (identity, now + self.ttl)
+            self._issued[token] = now
         return token
+
+    def issued_at(self, token: str) -> float | None:
+        """Unix time ``token`` was issued, or None if this store never issued it."""
+        with self._lock:
+            return self._issued.get(token)
 
     def resolve(self, token: str) -> Identity | None:
         with self._lock:
@@ -46,9 +55,11 @@ class TokenStore:
             identity, expiry = entry
             if time.time() > expiry:
                 del self._tokens[token]
+                self._issued.pop(token, None)
                 return None
             return identity
 
     def revoke(self, token: str) -> None:
         with self._lock:
             self._tokens.pop(token, None)
+            self._issued.pop(token, None)
