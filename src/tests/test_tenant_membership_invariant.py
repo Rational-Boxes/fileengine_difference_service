@@ -238,6 +238,10 @@ class _Store:
     def resolve(self, token):
         return self._ident if token == "t" else None
 
+    def issued_at(self, token):
+        import time
+        return time.time() if token == "t" else None
+
 
 def test_own_token_is_bound_to_the_tenant_it_was_issued_for():
     ident = ldap_auth.Identity(user="alice", roles=["administrators"],
@@ -277,6 +281,7 @@ def test_bridge_verifier_refuses_a_foreign_tenant(monkeypatch):
 
     monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
     monkeypatch.setattr(bridge_auth.token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda t, s, i: True)
 
     tok = _mint({"sub": "alice", "tenant": "alpha", "jti": "j1",
                  "roles": {"alpha": ["users"]}, "exp": int(time.time()) + 3600})
