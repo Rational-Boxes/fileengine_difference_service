@@ -85,7 +85,8 @@ def test_whoami_requires_authentication(client):
 def test_whoami_reflects_the_bearer_identity(client):
     r = client.get("/whoami", headers=_auth(client))
     assert r.status_code == 200
-    assert r.json() == {"user": "alice", "roles": ["users"], "tenant": "default"}
+    assert r.json() == {"user": "alice", "roles": ["users"], "tenant": "default",
+                        "plan": {"aec": True}}
 
 
 def test_a_bad_token_is_rejected(client):

@@ -53,6 +53,30 @@ class Outcome:
     TOO_LARGE = "too_large"        # a side exceeds DIFF_MAX_SOURCE_BYTES
     FAILED = "failed"              # attempted, exhausted its tiers, manifest written
     ERROR = "error"                # could not even attempt (e.g. version missing)
+    NOT_IN_PLAN = "not_in_plan"    # a 3D model, and the tenant is not on Project (AEC)
+
+
+#: Plugins whose comparisons are an AEC (Project plan) feature. PDF and text
+#: comparison are in every plan — a Team firm that receives a drawing can compare it.
+AEC_PLUGINS = frozenset({"3d"})
+
+
+def plan_gate(config):
+    """The process's one plan gate for ``config``, so every pipeline (one per
+    tenant) shares a single cache. Off unless FILEENGINE_FEATURE_GATING is on."""
+    gate = getattr(config, "_feature_gate", None)
+    if gate is None:
+        from .plan_features import dsn_from_parts, from_env
+
+        gate = from_env(dsn_from_parts(
+            getattr(config, "pg_host", "localhost"), getattr(config, "pg_port", 5434),
+            getattr(config, "pg_database", "fileengine"), getattr(config, "pg_user", ""),
+            getattr(config, "pg_password", "")))
+        try:
+            config._feature_gate = gate
+        except Exception:  # a frozen/test config: no sharing, still correct
+            pass
+    return gate
 
 
 @dataclass
@@ -74,10 +98,11 @@ class RunReport:
 class DiffPipeline:
     """Produces (or serves) the diff for one version pair."""
 
-    def __init__(self, config, registry, core):
+    def __init__(self, config, registry, core, *, gate=None):
         self.config = config
         self.registry = registry
         self.core = core
+        self.gate = gate if gate is not None else plan_gate(config)
         self.store = DiffRenditionStore(core)
         self.mime = DispatchMimeResolver(core)
 
@@ -108,6 +133,23 @@ class DiffPipeline:
             log.debug("%s: no diff plugin for %r", file_uid, mime)
             return RunReport(Outcome.UNSUPPORTED, file_uid=file_uid, base=pair.base,
                              target=pair.target, detail=mime)
+
+        # 2b) The AEC fence, before any content is read: a Team tenant's model
+        #     uploads cost nothing here. Checked on every run, cached or not, so a
+        #     tenant that leaves Project stops being served old 3D results too.
+        if plugin.name in AEC_PLUGINS:
+            from .plan_features import AEC, GateUnavailable
+
+            tenant = getattr(self.core, "tenant", "") or ""
+            try:
+                allowed = self.gate.allows(tenant, AEC)
+            except GateUnavailable as e:
+                return RunReport(Outcome.ERROR, file_uid=file_uid, base=pair.base,
+                                 target=pair.target, plugin=plugin.name, detail=str(e))
+            if not allowed:
+                log.debug("%s: 3D comparison is not in %s's plan", file_uid, tenant)
+                return RunReport(Outcome.NOT_IN_PLAN, file_uid=file_uid, base=pair.base,
+                                 target=pair.target, plugin=plugin.name, detail=AEC)
 
         # 3) Cache: a complete, current manifest means the work is already done.
         if not force:

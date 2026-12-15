@@ -131,6 +131,10 @@ def build_app(config: Config | None = None, *,
     app.state.bridge_verifier = bridge_verifier or BridgeTokenVerifier(
         config.bridge_url, config.bridge_introspect_ttl, jwt_secret=config.jwt_secret)
     app.state.registry = registry or default_registry(config)
+    # The AEC (Project plan) fence for 3D comparison; off unless the deployment
+    # enforces plan gating. Shared with the pipelines through the config.
+    from .pipeline import plan_gate
+    app.state.feature_gate = plan_gate(config)
     app.state.permissions = permissions or PermissionGate(config.permission_cache_ttl)
 
     # On-demand generation runs as the WORKER principal, not the caller: the

@@ -47,6 +47,7 @@ from .core_client import CoreClient
 from .deps import identity
 from .ldap_auth import Identity, authenticate
 from .manifest import Manifest
+from .pipeline import AEC_PLUGINS
 from .plugins.base import DiffStatus
 from .renditions import DiffRenditionStore
 from .versions import NoPredecessor, VersionError, resolve_pair
@@ -123,8 +124,19 @@ def auth_token(request: Request, body: dict = Body(...)) -> JSONResponse:
 
 
 @router.get("/whoami")
-def whoami(ident: Identity = Depends(identity)) -> dict:
-    return {"user": ident.user, "roles": ident.roles, "tenant": ident.tenant}
+def whoami(request: Request, ident: Identity = Depends(identity)) -> dict:
+    """Who is asking — and what this tenant's plan allows, so the web app can offer
+    3D comparison only where it will be served. ``aec`` is True, False, or None
+    when the plan could not be read (unknown is not off)."""
+    from .plan_features import AEC, GateUnavailable
+
+    gate = getattr(request.app.state, "feature_gate", None)
+    try:
+        aec = True if gate is None else gate.allows(ident.tenant, AEC)
+    except GateUnavailable:
+        aec = None
+    return {"user": ident.user, "roles": ident.roles, "tenant": ident.tenant,
+            "plan": {"aec": aec}}
 
 
 # ------------------------------ capability ---------------------------------
@@ -182,6 +194,22 @@ def _child_references(store: DiffRenditionStore, file_uid: str,
     return out
 
 
+def _require_plan(request: Request, ident: Identity) -> None:
+    from .plan_features import AEC, GateUnavailable
+
+    gate = getattr(request.app.state, "feature_gate", None)
+    if gate is None:
+        return
+    try:
+        allowed = gate.allows(ident.tenant, AEC)
+    except GateUnavailable as e:
+        raise HTTPException(status_code=503,
+                            detail="the workspace's plan could not be checked; "
+                                   "try again shortly") from e
+    if not allowed:
+        raise HTTPException(status_code=403, detail=gate.refusal(AEC))
+
+
 @router.get("/files/{file_uid}/diff")
 def file_diff(file_uid: str, request: Request,
               version: str = Query("", description="target version; default newest"),
@@ -224,6 +252,11 @@ def file_diff(file_uid: str, request: Request,
         return JSONResponse(status_code=200, content={
             "status": "unsupported", "mime": mime, "file_uid": file_uid,
             "base_version": pair.base, "target_version": pair.target})
+
+    # The AEC fence: 3D comparison is a Project-plan feature. Refused even when a
+    # result already exists, since serving it IS the feature.
+    if plugin.name in AEC_PLUGINS:
+        _require_plan(request, ident)
 
     manifest = store.find_manifest(file_uid, pair.base, pair.target,
                                    plugin.name, plugin.version)
