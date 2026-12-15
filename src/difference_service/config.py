@@ -153,6 +153,15 @@ class Config:
         # Hard ceiling on a single version's content, both sides of a pair. A pair
         # larger than this degrades rather than exhausting the worker (§4).
         self.max_source_bytes = _int("DIFF_MAX_SOURCE_BYTES", 268435456)  # 256 MiB
+        # --- The core database, read ONLY for plan features (plan_features.py),
+        #     and only when FILEENGINE_FEATURE_GATING is on: 3D comparison is an
+        #     AEC (Project plan) feature in the hosted service. Self-hosted
+        #     deployments leave gating off and never connect. ---
+        self.pg_host = _env("FILEENGINE_PG_HOST", "localhost")
+        self.pg_port = _int("FILEENGINE_PG_PORT", 5434)
+        self.pg_database = _env("FILEENGINE_PG_DATABASE", "fileengine")
+        self.pg_user = _env("FILEENGINE_PG_USER", "postgres")
+        self.pg_password = _env("FILEENGINE_PG_PASSWORD", "")
         # Wall-clock budget for one diff run before it degrades a tier / fails.
         self.diff_timeout_s = _int("DIFF_TIMEOUT_S", 600)
 
