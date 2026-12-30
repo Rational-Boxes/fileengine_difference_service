@@ -108,3 +108,41 @@ All targets ran at 200 iterations, and at 1500 iterations with seeds 1, 2 and 3.
 - **`test_the_copy_in_bcf_services_is_identical`** keeps the two `plan_features.py` copies in step, but it is not a behavioural test. Mutation runs must keep deselecting it.
 - **Not covered by the mutation set:** the PDF, 3D and XKT matching algorithms. Those have rich fixture tests but are large and heuristic, so a curated mutant set would mostly produce equivalent mutants.
 - **`DispatchMimeResolver` returns `None`** (meaning "unsupported") when `read_prefix` raises, even though a name is available. This is defensible, since a transient error is retried, but it is untested intent. It is now pinned by `test_dispatch_resolver_read_failure_is_none_and_cached`.
+
+## Resolved (fix/hardening-findings)
+
+| bug | fix |
+|---|---|
+| 1. `max_files` unvalidated | `api.py` `diff_reconcile`: anything but `null` or a plain `int` in 0..`MAX_RECONCILE_FILES` (10,000,000) is a 422 before the sweep is queued. Bools, floats (NaN/±Infinity included), strings and lists are refused. 0 or `null` still means "use `DIFF_RECONCILE_MAX_FILES`". |
+| 2. Validation echo 500 (incl. unauthenticated `/auth/token`) | `app.py`: an app-level `RequestValidationError` handler keeps FastAPI's `{"detail": [...]}` shape but returns only `type`/`loc`/`msg` (bounded, surrogate-escaped). It never returns `input`/`ctx`. Over-deep bodies that the parser refuses were already 4xx. |
+| 3. NaN / lone-surrogate `max_files` 500 after queueing | Covered by fix 1: rejected with 422, nothing queued, nothing echoed. |
+| 4. `pair_key` field bleed | `manifest.py`: each field is escaped (`\` → `\\`, `\|` → `\\|`) before the `\|` join. A field with neither character hashes exactly as before (pinned by `test_pair_key_is_unchanged_for_ids_without_separators`), so stored diffs keep their keys. |
+
+All 11 strict xfails are now ordinary passing tests. The fuzz reconcile target no longer tolerates any 500. New tests cover the accepted `max_files` range and check that a 422 does not echo the input. New mutants (all killed): M-API4 (validation removed), M-API5 (upper bound removed), M-APP1 (handler removed), M-APP2 (handler echoes input), M-MAN5 (no escaping), M-MAN6 (escape character not escaped). M-MAN1 was re-anchored on the new join.
+
+### After the fixes
+
+| run | result |
+|---|---|
+| default `pytest` | **589 passed**, 0 xfailed, 41 deselected |
+| `-m slow` | 2 passed |
+| fuzz | 13 passed at default; 13 passed at `FUZZ_ITERATIONS=1000` with seeds 7 and 42 |
+| mutation harness | **29/29 killed** |
+| `-m live` with dev LDAP up, core :50051 stopped (`DIFF_LIVE_PASSWORD` = the dev test user) | **6 passed, 1 failed, 32 skipped**. The 32 skips are "core gRPC not reachable"; the FileEngine services were deliberately not started. |
+
+**Live failure (pre-existing, not caused by these fixes):** `test_live.py::test_the_dev_admin_user_resolves_to_system_admin` asserts that `testuser@rationalboxes.com` holds `system_admin`. Since the H2 fix the directory maps `administrators` to `tenant_admin` only, and the bind returns `users, contributors, share_public, administrators, share_external, tenant_admin`. The test expectation is stale (see Decisions needed).
+
+## Decisions needed
+
+- **`test_the_dev_admin_user_resolves_to_system_admin`**: either change the test to expect `tenant_admin` and not `system_admin` (recommended, since that matches the H2 policy), or put a dedicated `system_admin` dev fixture user in LDAP for this check. It was left unchanged because the test asserts a security role mapping.
+
+## Still open
+
+- 32 live tests need a running core (:50051) and were not run.
+- The rest of "Remaining gaps and recommendations" above is unchanged.
+
+## Deploy notes
+
+- `POST /diff/reconcile` now returns 422 for a `max_files` that is not an integer from 0 to 10,000,000. Before, such values were accepted. Callers that send a string or float (e.g. `"100"`) must send an integer. `DIFF_RECONCILE_MAX_FILES` (env) is not validated by this change.
+- 422 bodies no longer contain `input`/`ctx`. The `detail` list shape is unchanged.
+- The `pair_key` change does not re-key existing diffs, because core-generated ids contain no `|` or `\`.
