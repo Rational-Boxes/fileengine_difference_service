@@ -141,7 +141,12 @@ def test_the_seen_window_is_bounded():
     c = _consumer()
     for i in range(5000):
         c.handle(_event(event_id=f"e{i}"))
-    assert len(c._seen) <= 4096
+    # <= alone passes when nothing is ever recorded (dedupe broken entirely).
+    assert 0 < len(c._seen) <= 4096
+    runs = len(c._fake.runs)
+    assert runs == 5000
+    c.handle(_event(event_id="e4999"))             # newest id is still remembered
+    assert len(c._fake.runs) == runs
 
 
 # ------------------------------------------------------------- ack semantics

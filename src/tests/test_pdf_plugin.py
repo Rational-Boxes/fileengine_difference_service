@@ -92,6 +92,7 @@ def test_no_outlines_degrades_rather_than_emitting_text():
     # The no-client-fonts rule is absolute: without outlines the page must drop a
     # tier, never fall back to a <text> element that renders differently per client.
     result = _diff(F.added_object_pair(), PdfDiffPlugin(glyphs=NoGlyphs()))
+    assert result.children, "all() over no pages is vacuously true"
     assert all(c.mode != DiffMode.VECTOR for c in result.children)
     for c in result.children:
         assert b"<text" not in c.data
@@ -239,7 +240,9 @@ def test_an_inserted_page_is_wholly_added():
 
 # ------------------------------------------------------------------ output
 def test_children_are_svg_renditions():
-    for child in _diff(F.added_object_pair()).children:
+    children = _diff(F.added_object_pair()).children
+    assert children, "an empty result would make the loop below vacuous"
+    for child in children:
         assert child.kind == "page"
         assert child.mime == "image/svg+xml" and child.ext == "svg"
         assert child.data.startswith(b"<svg")
