@@ -168,3 +168,25 @@ None.
 - 422 bodies no longer contain `input`/`ctx`. The `detail` list shape is unchanged.
 - The `pair_key` change does not re-key existing diffs, because core-generated ids contain no `|` or `\`.
 - Tenant name rule (decision 1): a request whose `X-Tenant` is not `[a-z0-9_]+` (after lower-casing) now gets 400 `invalid X-Tenant`; it used to be used verbatim. A case variant (`ACME`) now acts as `acme`. A Host label that is not a tenant name now resolves to the default tenant (`FILEENGINE_DIFF_TENANT` / the configured `tenant`).
+
+## Follow-up (2026-12-30): Host label validated before lower-casing
+
+Aligned with discussion_threaded_communication so every door behaves identically.
+`http_auth.extract_tenant` lower-cased the first Host label and THEN applied the
+tenant-name rule; `str.lower` folds some non-ASCII letters onto ASCII (KELVIN
+SIGN U+212A becomes `k`), so a label `\u212acme` resolved to tenant `kcme`. The
+raw label segment is now validated (`valid_tenant_name(raw)`, which refuses
+non-ASCII) and only the reserved-label check uses the lower-cased form. A real
+HTTP Host header is latin-1 decoded, so U+212A cannot arrive as that character
+over the wire; the fix makes the function correct for every caller anyway.
+
+Tests (`test_tenant_name_rule.py`): KELVIN SIGN, fullwidth, dotted capital I, long
+s, sharp s and accented labels (plain and `-iface`) are the default, not a
+tenant; a seeded fuzz over labels mixing ASCII with those letters against an
+oracle that validates the raw segment. Mutant M-TN4b (validate the lower-cased
+label again); M-TN4 re-pointed at the changed source line.
+
+### Deploy note
+
+- A Host label containing non-ASCII letters that lower-case to ASCII now resolves
+  to the default tenant instead of the folded name. No env key changed.
