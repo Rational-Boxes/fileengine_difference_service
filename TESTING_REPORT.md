@@ -108,3 +108,88 @@ All targets ran at 200 iterations, and at 1500 iterations with seeds 1, 2 and 3.
 - **`test_the_copy_in_bcf_services_is_identical`** keeps the two `plan_features.py` copies in step, but it is not a behavioural test. Mutation runs must keep deselecting it.
 - **Not covered by the mutation set:** the PDF, 3D and XKT matching algorithms. Those have rich fixture tests but are large and heuristic, so a curated mutant set would mostly produce equivalent mutants.
 - **`DispatchMimeResolver` returns `None`** (meaning "unsupported") when `read_prefix` raises, even though a name is available. This is defensible, since a transient error is retried, but it is untested intent. It is now pinned by `test_dispatch_resolver_read_failure_is_none_and_cached`.
+
+## Resolved (fix/hardening-findings)
+
+| bug | fix |
+|---|---|
+| 1. `max_files` unvalidated | `api.py` `diff_reconcile`: anything but `null` or a plain `int` in 0..`MAX_RECONCILE_FILES` (10,000,000) is a 422 before the sweep is queued. Bools, floats (NaN/±Infinity included), strings and lists are refused. 0 or `null` still means "use `DIFF_RECONCILE_MAX_FILES`". |
+| 2. Validation echo 500 (incl. unauthenticated `/auth/token`) | `app.py`: an app-level `RequestValidationError` handler keeps FastAPI's `{"detail": [...]}` shape but returns only `type`/`loc`/`msg` (bounded, surrogate-escaped). It never returns `input`/`ctx`. Over-deep bodies that the parser refuses were already 4xx. |
+| 3. NaN / lone-surrogate `max_files` 500 after queueing | Covered by fix 1: rejected with 422, nothing queued, nothing echoed. |
+| 4. `pair_key` field bleed | `manifest.py`: each field is escaped (`\` → `\\`, `\|` → `\\|`) before the `\|` join. A field with neither character hashes exactly as before (pinned by `test_pair_key_is_unchanged_for_ids_without_separators`), so stored diffs keep their keys. |
+
+All 11 strict xfails are now ordinary passing tests. The fuzz reconcile target no longer tolerates any 500. New tests cover the accepted `max_files` range and check that a 422 does not echo the input. New mutants (all killed): M-API4 (validation removed), M-API5 (upper bound removed), M-APP1 (handler removed), M-APP2 (handler echoes input), M-MAN5 (no escaping), M-MAN6 (escape character not escaped). M-MAN1 was re-anchored on the new join.
+
+### After the fixes
+
+| run | result |
+|---|---|
+| default `pytest` | **589 passed**, 0 xfailed, 41 deselected |
+| `-m slow` | 2 passed |
+| fuzz | 13 passed at default; 13 passed at `FUZZ_ITERATIONS=1000` with seeds 7 and 42 |
+| mutation harness | **29/29 killed** |
+| `-m live` with dev LDAP up, core :50051 stopped (`DIFF_LIVE_PASSWORD` = the dev test user) | **6 passed, 1 failed, 32 skipped**. The 32 skips are "core gRPC not reachable"; the FileEngine services were deliberately not started. |
+
+**Live failure (pre-existing, now resolved):** `test_live.py::test_the_dev_admin_user_resolves_to_system_admin` asserted that `testuser@rationalboxes.com` holds `system_admin`, a stale expectation since H2. Resolved below.
+
+### Decision 1: the tenant name rule, and the live role test (2026-12-30)
+
+| change | fix |
+|---|---|
+| shared rule | `src/difference_service/tenant_access.py`: `TENANT_NAME` + `valid_tenant_name` (fullmatch `[a-z0-9_]+` after lower-casing; ASCII only, since `str.lower` folds KELVIN SIGN onto `k`). Byte-identical in every Python door's copy. |
+| `X-Tenant` | `http_auth.py` `extract_tenant`: only HTTP whitespace (space/tab) is trimmed; an unusable non-reserved value gives `""`, never the raw value and never the Host's tenant. It used to be passed through verbatim. Reserved names keep their handling. |
+| request fail-closed | `deps.py` `identity`: `""` is a 400 `invalid X-Tenant` before any credential is resolved. |
+| Host label | `http_auth.py`: an unusable label (after the `-` split and lower-casing) is no tenant, i.e. the configured default. |
+| live role test | `src/tests/test_live.py`: renamed to `test_the_dev_admin_user_resolves_to_tenant_admin_not_system_admin`; it asserts `administrators` and `tenant_admin` are held and `system_admin` is NOT (since H2 `administrators` maps only to `tenant_admin`). The stale `system_admin` remark in the fail-closed test's docstring was corrected too. |
+
+This service keeps no per-tenant schema (diffs live in the core as renditions), so there is no schema-name conversion to change. Event tenants come from the core's stream, not a request, and are unchanged.
+
+Tests: `src/tests/test_tenant_name_rule.py` (45 cases, incl. the 400 before credentials); two new fuzz targets against an independent oracle (`test_fuzz_valid_tenant_name_matches_the_oracle`, `test_fuzz_extract_tenant_never_passes_an_unusable_name_through`), and `test_fuzz_diff_endpoint_answers_a_defined_status` now expects 400 exactly when the fuzzed `X-Tenant` is unusable. New mutants M-TN1 to M-TN5: **34/34 killed**.
+
+| run | result |
+|---|---|
+| default `pytest` | **636 passed**, 41 deselected |
+| `-m slow` | 2 passed |
+| fuzz | 15 passed at default; 15 passed at `FUZZ_ITERATIONS=1000` with seeds 7 and 42 |
+| `-m live` (dev LDAP up, core :50051 stopped) | **7 passed, 0 failed, 32 skipped** ("core gRPC not reachable"). The renamed role test ran against dev LDAP and passed. |
+
+## Decisions needed
+
+None.
+
+## Still open
+
+- 32 live tests need a running core (:50051) and were not run.
+- The rest of "Remaining gaps and recommendations" above is unchanged.
+
+## Deploy notes
+
+- `POST /diff/reconcile` now returns 422 for a `max_files` that is not an integer from 0 to 10,000,000. Before, such values were accepted. Callers that send a string or float (e.g. `"100"`) must send an integer. `DIFF_RECONCILE_MAX_FILES` (env) is not validated by this change.
+- 422 bodies no longer contain `input`/`ctx`. The `detail` list shape is unchanged.
+- The `pair_key` change does not re-key existing diffs, because core-generated ids contain no `|` or `\`.
+- Tenant name rule (decision 1): a request whose `X-Tenant` is not `[a-z0-9_]+` (after lower-casing) now gets 400 `invalid X-Tenant`; it used to be used verbatim. A case variant (`ACME`) now acts as `acme`. A Host label that is not a tenant name now resolves to the default tenant (`FILEENGINE_DIFF_TENANT` / the configured `tenant`).
+
+## Follow-up (2026-12-30): Host label validated before lower-casing
+
+Aligned with discussion_threaded_communication so every door behaves identically.
+`http_auth.extract_tenant` lower-cased the first Host label and THEN applied the
+tenant-name rule; `str.lower` folds some non-ASCII letters onto ASCII (KELVIN
+SIGN U+212A becomes `k`), so a label `\u212acme` resolved to tenant `kcme`. The
+raw label segment is now validated (`valid_tenant_name(raw)`, which refuses
+non-ASCII) and only the reserved-label check uses the lower-cased form. A real
+HTTP Host header is latin-1 decoded, so U+212A cannot arrive as that character
+over the wire; the fix makes the function correct for every caller anyway.
+
+Tests (`test_tenant_name_rule.py`): KELVIN SIGN, fullwidth, dotted capital I, long
+s, sharp s and accented labels (plain and `-iface`) are the default, not a
+tenant; a seeded fuzz over labels mixing ASCII with those letters against an
+oracle that validates the raw segment. Mutant M-TN4b (validate the lower-cased
+label again); M-TN4 re-pointed at the changed source line.
+
+Results: full suite 644 passed (hermetic default; live and slow deselected); tenant-rule and fuzz tests at FUZZ_ITERATIONS=1000,
+seeds 1 and 99: green; mutation harness **35/35 killed**.
+
+### Deploy note
+
+- A Host label containing non-ASCII letters that lower-case to ASCII now resolves
+  to the default tenant instead of the folded name. No env key changed.

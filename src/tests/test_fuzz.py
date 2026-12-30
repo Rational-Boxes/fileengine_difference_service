@@ -249,12 +249,19 @@ def test_fuzz_pair_key_is_fixed_width_hex_and_deterministic():
         assert name.startswith(f"diff.{k}.page.") and name.endswith(".svg"), ctx("child_name", i, name)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "LATENT PRODUCT DEFECT (low severity): pair_key hashes the '|'-joined fields "
-    "without escaping, so ('a|b','c',...) and ('a','b|c',...) share one cache key. "
-    "Not reachable with core-generated uids/version ids, which contain no '|'."))
 def test_pair_key_fields_cannot_bleed_into_each_other():
     assert pair_key("a|b", "c", "d", "pdf", 1) != pair_key("a", "b|c", "d", "pdf", 1)
+    # Escaping only '|' is not enough: ('x\\', '|y') and ('x|\\', 'y') would
+    # still collide unless the escape character is itself escaped.
+    assert pair_key("x\\", "|y", "d", "pdf", 1) != pair_key("x|\\", "y", "d", "pdf", 1)
+
+
+def test_pair_key_is_unchanged_for_ids_without_separators():
+    # Escaping must not re-key diffs already stored under core-generated ids.
+    import hashlib
+    raw = "uid-1|1700000000000|1700000000001|pdf|3"
+    assert pair_key("uid-1", "1700000000000", "1700000000001", "pdf", 3) == \
+        hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 def _rand_manifest(r):
@@ -415,6 +422,18 @@ def test_fuzz_diff_endpoint_answers_a_defined_status(api_client):
         resp = c.get(path, headers={k: v.encode("utf-8", "surrogatepass")
                                               for k, v in hdr.items()})
         where = ctx("diff_api", i, path[:120], q, hdr.keys(), resp.status_code, resp.text[:200])
+        # The tenant name rule (decision 1): an X-Tenant that is not a tenant name
+        # is a 400 before anything else, and only then. The server sees the
+        # header's bytes as latin-1.
+        sent = hdr.get("X-Tenant", "").encode("utf-8", "surrogatepass").decode("latin-1")
+        sent = sent.strip(" \t")
+        bad_tenant = bool(sent) and sent.lower() not in {"www", "api", "localhost", "login"} \
+            and not _tenant_oracle(sent)
+        if bad_tenant:
+            # (or the routing 404 for a path no handler matched: routing runs first)
+            assert resp.json() == ({"detail": "invalid X-Tenant"} if resp.status_code == 400
+                                   else {"detail": "Not Found"}), where
+            continue
         assert resp.status_code in (200, 202, 401, 403, 404, 422), where
         if resp.status_code in (200, 202) and resp.json().get("status") in ("pending", "ready"):
             # Whatever was asked, a served pair is old -> new in core order.
@@ -428,14 +447,6 @@ def test_fuzz_diff_endpoint_answers_a_defined_status(api_client):
             # from routing before any handler runs.
             assert resp.status_code == 403 or (
                 resp.status_code == 404 and resp.json() == {"detail": "Not Found"}), where
-
-
-def _non_finite(body):
-    """The pinned 'validation error echoes an unserialisable input' class: a
-    non-finite float, or a list nested deep enough (~1000) to parse but not to
-    re-encode (RecursionError). Deeper still, the parser itself refuses (400)."""
-    return (any(tok in body for tok in ("NaN", "Infinity", "\\ud800"))
-            or body.startswith("[" * 900))
 
 
 def _deep(n):
@@ -458,7 +469,6 @@ def test_fuzz_reconcile_body_never_500s_and_never_lets_a_reader_sweep(api_client
         lambda: '{"max_files": "\\ud800"}', lambda: b"\xff\xfe".decode("latin-1"),
         lambda: json.dumps({any_string(r)[:100]: any_string(r)[:100]}),
     ]
-    known_500 = []
     for i in range(ITER):
         body = r.choice(bodies)()
         who = r.choice(["admin", "reader"])
@@ -466,14 +476,55 @@ def test_fuzz_reconcile_body_never_500s_and_never_lets_a_reader_sweep(api_client
         resp = c.post("/diff/reconcile", content=body.encode("utf-8", "surrogatepass"),
                       headers=admin if who == "admin" else reader)
         where = ctx("reconcile_api", i, who, body[:120], resp.status_code, resp.text[:200])
-        if resp.status_code == 500 and _non_finite(body):
-            # Pinned product bug (test_hardening_gaps.py::test_a_non_finite_json_body_*
-            # and ::test_reconcile_unserialisable_max_files_is_rejected); counted, not hidden.
-            known_500.append(i)
-            continue
         assert resp.status_code < 500, where
         if who == "reader":
             assert resp.status_code in (400, 403, 422), where
             assert len(c.jobs.sweeps) == before, where
         else:
             assert resp.status_code in (202, 400, 422), where
+
+
+# ── decision 1 (2026-12-30): the tenant name rule ────────────────────────────
+
+_TN_ALLOWED = "abcdefghijklmnopqrstuvwxyz0123456789_"
+_TN_ALPHABET = "abcXYZ019_-.,= +\\\x00\n\téKİаK*()"
+
+
+def _tenant_oracle(value) -> bool:
+    """Decision 1, written independently of tenant_access.valid_tenant_name."""
+    return (isinstance(value, str) and value != "" and value.isascii()
+            and all(c in _TN_ALLOWED for c in value.lower()))
+
+
+def _tenant_value(r):
+    if r.random() < 0.5:
+        return "".join(r.choice(_TN_ALPHABET) for _ in range(r.randint(0, 12)))
+    return r.choice([
+        any_string(r), None, [], ["a"], {}, b"acme", 1.5, True, 0, -1, 2**63, 2**64,
+        "acme\n", "a,ou=x", "Kcme", "A_B", "a" * 5000, "\ud800", "ѕуѕtеm"])
+
+
+def test_fuzz_valid_tenant_name_matches_the_oracle():
+    from difference_service.tenant_access import valid_tenant_name
+    r = rng_for("valid_tenant_name")
+    for i in range(ITER):
+        v = _tenant_value(r)
+        assert valid_tenant_name(v) == (v.lower() if _tenant_oracle(v) else ""), \
+            ctx("valid_tenant_name", i, v)
+
+
+def test_fuzz_extract_tenant_never_passes_an_unusable_name_through(monkeypatch):
+    from difference_service import http_auth
+    monkeypatch.delenv("LOGIN_SUBDOMAIN", raising=False)
+    r = rng_for("extract_tenant_rule")
+    for i in range(ITER):
+        v = _tenant_value(r)
+        s = v if isinstance(v, str) else repr(v)
+        headers = {"x-tenant": s} if r.random() < 0.5 else {}
+        host = r.choice([f"{s}.example.com", f"{s}-drive.example.com", "x.y.z", s])
+        out = http_auth.extract_tenant(headers, host, "default")
+        c = ctx("extract_tenant_rule", i, headers, host)
+        assert out in ("", "default") or (_tenant_oracle(out) and out == out.lower()), c
+        explicit = s.strip(" \t")
+        if headers and explicit and explicit.lower() not in {"www", "api", "localhost", "login"}:
+            assert out == (explicit.lower() if _tenant_oracle(explicit) else ""), c

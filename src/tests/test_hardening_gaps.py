@@ -166,13 +166,8 @@ def test_tenant_admin_role_also_starts_a_sweep(client):
     assert r.status_code == 202 and client.jobs.sweeps
 
 
-# ------------------------------------------------------------ product defect
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: POST /diff/reconcile passes body max_files through unvalidated; "
-    "a string/negative/bool is echoed with 202 'started' and the background sweep "
-    "then crashes (TypeError on int >= str) or truncates after one file. "
-    "Expected a 422."))
-@pytest.mark.parametrize("bad", ["abc", -5, True, [1]])
+# ----------------------- formerly pinned product defects (fix/hardening-findings)
+@pytest.mark.parametrize("bad", ["abc", -5, True, [1], 1.5, 10_000_001, 2 ** 64])
 def test_reconcile_rejects_a_malformed_max_files(client, bad):
     r = client.post("/diff/reconcile", json={"max_files": bad},
                     headers=api_t._auth(client, roles=("administrators",)))
@@ -180,12 +175,6 @@ def test_reconcile_rejects_a_malformed_max_files(client, bad):
     assert client.jobs.sweeps == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: a JSON body that parses to a non-finite float (top-level NaN / "
-    "Infinity, which Python's json accepts) or a list nested ~1000 deep makes the "
-    "422 validation response echo the input, which cannot be serialised (ValueError / "
-    "RecursionError) -> 500. Reachable "
-    "UNAUTHENTICATED on POST /auth/token (and on /diff/reconcile)."))
 @pytest.mark.parametrize("path,body", [("/auth/token", "NaN"), ("/auth/token", "-Infinity"),
                                        ("/auth/token", "[" * 1000 + "]" * 1000),
                                        ("/diff/reconcile", "NaN")])
@@ -198,10 +187,6 @@ def test_a_non_finite_json_body_is_a_clean_4xx(client, path, body):
     assert 400 <= r.status_code < 500, (r.status_code, r.text[:200])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: an admin's {'max_files': NaN} or a lone-surrogate string is "
-    "accepted and echoed in the 202 body, which cannot be serialised -> 500 (after "
-    "the sweep was already queued)."))
 @pytest.mark.parametrize("body", ['{"max_files": NaN}', '{"max_files": "\\ud800"}'])
 def test_reconcile_unserialisable_max_files_is_rejected(client, body):
     from fastapi.testclient import TestClient
@@ -209,3 +194,23 @@ def test_reconcile_unserialisable_max_files_is_rejected(client, body):
     r = c.post("/diff/reconcile", content=body, headers={
         "Content-Type": "application/json", **api_t._auth(client, roles=("administrators",))})
     assert r.status_code == 422 and client.jobs.sweeps == []
+
+
+@pytest.mark.parametrize("value,expected", [(None, None), (0, None), (1, 1),
+                                            (10_000_000, 10_000_000)])
+def test_reconcile_accepts_max_files_within_the_bound(client, value, expected):
+    r = client.post("/diff/reconcile", json={"max_files": value},
+                    headers=api_t._auth(client, roles=("administrators",)))
+    assert r.status_code == 202 and r.json()["max_files"] == expected
+    assert len(client.jobs.sweeps) == 1
+
+
+def test_validation_422_keeps_the_detail_shape_without_echoing_input(client):
+    from fastapi.testclient import TestClient
+    c = TestClient(client.app, raise_server_exceptions=False)
+    r = c.post("/auth/token", content='"secret-\\ud800-value"',
+               headers={"Content-Type": "application/json"})
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail and all(set(e) == {"type", "loc", "msg"} for e in detail)
+    assert "secret" not in r.text

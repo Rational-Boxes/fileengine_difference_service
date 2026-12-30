@@ -285,6 +285,11 @@ def file_diff(file_uid: str, request: Request,
         "plugin": plugin.name, "plugin_version": plugin.version})
 
 
+#: Upper bound on a requested sweep size (files), so a caller cannot ask for a
+#: value the sweep's counter comparison or the response encoder mishandles.
+MAX_RECONCILE_FILES = 10_000_000
+
+
 @router.post("/diff/reconcile")
 def diff_reconcile(request: Request, body: dict = Body(default={}),
                    ident: Identity = Depends(identity)) -> JSONResponse:
@@ -301,7 +306,16 @@ def diff_reconcile(request: Request, body: dict = Body(default={}),
         raise HTTPException(status_code=403, detail="tenant administrator required")
 
     config: Config = request.app.state.config
-    max_files = body.get("max_files") or getattr(config, "reconcile_max_files", 0) or None
+    requested = body.get("max_files")
+    # Validated before anything is queued: a string, bool, float (NaN included) or
+    # out-of-range value used to be accepted with 202 and then crash or truncate
+    # the background sweep, or 500 when echoed back.
+    if requested is not None and (type(requested) is not int
+                                  or not 0 <= requested <= MAX_RECONCILE_FILES):
+        raise HTTPException(status_code=422, detail=(
+            f"max_files must be an integer from 0 to {MAX_RECONCILE_FILES} "
+            "(0 or null for the configured default)"))
+    max_files = requested or getattr(config, "reconcile_max_files", 0) or None
     started = request.app.state.jobs.submit_sweep(ident.tenant, max_files=max_files,
                                                   registry=request.app.state.registry)
     return JSONResponse(status_code=202, content={

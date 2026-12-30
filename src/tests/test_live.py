@@ -151,10 +151,9 @@ def test_read_permission_gate_answers_for_the_root(config, core_up, ldap_up):
 def test_permission_check_fails_closed_when_the_core_is_unreachable(config, ldap_up):
     """Fail-closed is the whole point of the gate: an *error* must deny, not allow.
 
-    Deliberately not asserted via a nonexistent UID — the dev test user resolves to
-    ``system_admin``, which bypasses ACL evaluation in the core, so a bogus UID
-    answers True and would prove nothing. Pointing at a dead endpoint exercises the
-    real failure path."""
+    Deliberately not asserted via a nonexistent UID: the core's CheckPermission
+    fails open on a missing uid, so a bogus UID can answer True and would prove
+    nothing. Pointing at a dead endpoint exercises the real failure path."""
     ident = authenticate(config, LIVE_USER, LIVE_PASSWORD)
     cfg = _config()
     cfg.grpc_host, cfg.grpc_port = "127.0.0.1", "1"
@@ -163,16 +162,19 @@ def test_permission_check_fails_closed_when_the_core_is_unreachable(config, ldap
     assert core.check_permission(ROOT_UID, "READ") is False
 
 
-def test_the_dev_admin_user_resolves_to_system_admin(config, ldap_up):
+def test_the_dev_admin_user_resolves_to_tenant_admin_not_system_admin(config, ldap_up):
     """Pins the CURRENT mapping so a change to it is a visible test failure.
 
-    ``ldap_auth`` maps the tenant ``administrators`` group to the core's
-    ``system_admin`` role — which is a full ACL bypass in the core — matching
-    convert_search_ai / folder_actions / discussion. Worth knowing when reading
-    any permission result for an admin: it is not evidence the ACL allowed it."""
+    Since H2 (S12) ``ldap_auth`` maps the tenant ``administrators`` group to the
+    core's ``tenant_admin`` role only. It used to map it to ``system_admin``, a
+    full ACL bypass in the core, which made every tenant administrator signing
+    in here break-glass. ``system_admin`` is reserved: no tenant group may
+    confer it, so it must never appear for a directory user."""
     ident = authenticate(config, LIVE_USER, LIVE_PASSWORD)
+    assert ident.authenticated
     assert "administrators" in ident.roles
-    assert "system_admin" in ident.roles
+    assert "tenant_admin" in ident.roles
+    assert "system_admin" not in ident.roles
 
 
 # --------------------------------------------------------------------- ready
