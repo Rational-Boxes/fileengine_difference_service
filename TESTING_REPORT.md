@@ -130,11 +130,32 @@ All 11 strict xfails are now ordinary passing tests. The fuzz reconcile target n
 | mutation harness | **29/29 killed** |
 | `-m live` with dev LDAP up, core :50051 stopped (`DIFF_LIVE_PASSWORD` = the dev test user) | **6 passed, 1 failed, 32 skipped**. The 32 skips are "core gRPC not reachable"; the FileEngine services were deliberately not started. |
 
-**Live failure (pre-existing, not caused by these fixes):** `test_live.py::test_the_dev_admin_user_resolves_to_system_admin` asserts that `testuser@rationalboxes.com` holds `system_admin`. Since the H2 fix the directory maps `administrators` to `tenant_admin` only, and the bind returns `users, contributors, share_public, administrators, share_external, tenant_admin`. The test expectation is stale (see Decisions needed).
+**Live failure (pre-existing, now resolved):** `test_live.py::test_the_dev_admin_user_resolves_to_system_admin` asserted that `testuser@rationalboxes.com` holds `system_admin`, a stale expectation since H2. Resolved below.
+
+### Decision 1: the tenant name rule, and the live role test (2026-12-30)
+
+| change | fix |
+|---|---|
+| shared rule | `src/difference_service/tenant_access.py`: `TENANT_NAME` + `valid_tenant_name` (fullmatch `[a-z0-9_]+` after lower-casing; ASCII only, since `str.lower` folds KELVIN SIGN onto `k`). Byte-identical in every Python door's copy. |
+| `X-Tenant` | `http_auth.py` `extract_tenant`: only HTTP whitespace (space/tab) is trimmed; an unusable non-reserved value gives `""`, never the raw value and never the Host's tenant. It used to be passed through verbatim. Reserved names keep their handling. |
+| request fail-closed | `deps.py` `identity`: `""` is a 400 `invalid X-Tenant` before any credential is resolved. |
+| Host label | `http_auth.py`: an unusable label (after the `-` split and lower-casing) is no tenant, i.e. the configured default. |
+| live role test | `src/tests/test_live.py`: renamed to `test_the_dev_admin_user_resolves_to_tenant_admin_not_system_admin`; it asserts `administrators` and `tenant_admin` are held and `system_admin` is NOT (since H2 `administrators` maps only to `tenant_admin`). The stale `system_admin` remark in the fail-closed test's docstring was corrected too. |
+
+This service keeps no per-tenant schema (diffs live in the core as renditions), so there is no schema-name conversion to change. Event tenants come from the core's stream, not a request, and are unchanged.
+
+Tests: `src/tests/test_tenant_name_rule.py` (45 cases, incl. the 400 before credentials); two new fuzz targets against an independent oracle (`test_fuzz_valid_tenant_name_matches_the_oracle`, `test_fuzz_extract_tenant_never_passes_an_unusable_name_through`), and `test_fuzz_diff_endpoint_answers_a_defined_status` now expects 400 exactly when the fuzzed `X-Tenant` is unusable. New mutants M-TN1 to M-TN5: **34/34 killed**.
+
+| run | result |
+|---|---|
+| default `pytest` | **636 passed**, 41 deselected |
+| `-m slow` | 2 passed |
+| fuzz | 15 passed at default; 15 passed at `FUZZ_ITERATIONS=1000` with seeds 7 and 42 |
+| `-m live` (dev LDAP up, core :50051 stopped) | **7 passed, 0 failed, 32 skipped** ("core gRPC not reachable"). The renamed role test ran against dev LDAP and passed. |
 
 ## Decisions needed
 
-- **`test_the_dev_admin_user_resolves_to_system_admin`**: either change the test to expect `tenant_admin` and not `system_admin` (recommended, since that matches the H2 policy), or put a dedicated `system_admin` dev fixture user in LDAP for this check. It was left unchanged because the test asserts a security role mapping.
+None.
 
 ## Still open
 
@@ -146,3 +167,4 @@ All 11 strict xfails are now ordinary passing tests. The fuzz reconcile target n
 - `POST /diff/reconcile` now returns 422 for a `max_files` that is not an integer from 0 to 10,000,000. Before, such values were accepted. Callers that send a string or float (e.g. `"100"`) must send an integer. `DIFF_RECONCILE_MAX_FILES` (env) is not validated by this change.
 - 422 bodies no longer contain `input`/`ctx`. The `detail` list shape is unchanged.
 - The `pair_key` change does not re-key existing diffs, because core-generated ids contain no `|` or `\`.
+- Tenant name rule (decision 1): a request whose `X-Tenant` is not `[a-z0-9_]+` (after lower-casing) now gets 400 `invalid X-Tenant`; it used to be used verbatim. A case variant (`ACME`) now acts as `acme`. A Host label that is not a tenant name now resolves to the default tenant (`FILEENGINE_DIFF_TENANT` / the configured `tenant`).
