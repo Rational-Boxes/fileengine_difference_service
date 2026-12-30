@@ -78,6 +78,7 @@ def test_pdf_fixtures_are_structurally_valid():
 def test_real_document_fixtures_open_and_have_pages():
     pypdf = pytest.importorskip("pypdf", reason="pypdf not installed")
     import io
+    assert pdf.REAL_DOCUMENTS, "no real documents: the loop below would check nothing"
     for name in pdf.REAL_DOCUMENTS:
         build, _truth = pdf.PAIRS[name]
         for side, data in zip(("v1", "v2"), build()):
@@ -94,11 +95,17 @@ def test_pdf_xref_offsets_point_at_their_objects():
     assert data[xref_at:xref_at + 4] == b"xref"
     # lines: 0="xref", 1="0 N", 2=the free entry for object 0, 3+ = objects 1..N
     lines = data[xref_at:].split(b"\n")
+    checked = 0
     for i, line in enumerate(lines[3:], start=1):
         if not line.strip() or line.startswith(b"trailer"):
             break
         offset = int(line.split()[0])
         assert data[offset:offset + len(b"%d 0 obj" % i)] == b"%d 0 obj" % i
+        checked += 1
+    # The loop breaks on the first blank line; without this an xref table the
+    # parser could not split would verify nothing and pass.
+    declared = int(lines[1].split()[1])
+    assert checked == declared - 1 and checked >= 3, (checked, declared)
 
 
 def test_added_object_only_appends():
