@@ -116,6 +116,27 @@ CASES = [
     ("M-MAN6", PKG + "manifest.py", '.replace("\\\\", "\\\\\\\\")', "",
      [T + "test_fuzz.py::test_pair_key_fields_cannot_bleed_into_each_other"],
      "escape character itself not escaped"),
+    # decision 1 (2026-12-30): the tenant name rule
+    ("M-TN1", PKG + "tenant_access.py", 'return name if TENANT_NAME.fullmatch(name) else ""',
+     'return name if TENANT_NAME.match(name) else ""',
+     [T + "test_tenant_name_rule.py", T + "test_fuzz.py::test_fuzz_valid_tenant_name_matches_the_oracle"],
+     "tenant name rule accepts a valid prefix (match, not fullmatch)"),
+    ("M-TN2", PKG + "tenant_access.py", "if not isinstance(value, str) or not value.isascii():",
+     "if not isinstance(value, str):",
+     [T + "test_tenant_name_rule.py", T + "test_fuzz.py::test_fuzz_valid_tenant_name_matches_the_oracle"],
+     "non-ASCII lower-cased into a tenant (KELVIN SIGN -> k)"),
+    ("M-TN3", PKG + "http_auth.py", "        return valid_tenant_name(explicit)",
+     "        return valid_tenant_name(explicit) or explicit",
+     [T + "test_tenant_name_rule.py", T + "test_fuzz.py::test_fuzz_extract_tenant_never_passes_an_unusable_name_through"],
+     "unusable X-Tenant passed through verbatim again"),
+    ("M-TN4", PKG + "http_auth.py", "            return valid_tenant_name(first) or default",
+     "            return first",
+     [T + "test_tenant_name_rule.py", T + "test_fuzz.py::test_fuzz_extract_tenant_never_passes_an_unusable_name_through"],
+     "unusable Host label passed through"),
+    ("M-TN5", PKG + "deps.py",
+     '    if not tenant:\n        raise HTTPException(status_code=400, detail="invalid X-Tenant")\n', "",
+     [T + "test_tenant_name_rule.py", T + "test_fuzz.py::test_fuzz_diff_endpoint_answers_a_defined_status"],
+     "unusable X-Tenant reaches credential resolution"),
 ]
 
 
