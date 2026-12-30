@@ -96,6 +96,25 @@ CASES = [
      "off-by-one on the source-size cap"),
     ("M-CON1", PKG + "consumer.py", "        if event_id in self._seen:", "        if False:",
      [T + "test_consumer.py"], "event dedupe dropped (each redelivery reruns)"),
+    # fix/hardening-findings regressions
+    ("M-API4", PKG + "api.py", "if requested is not None and (type(requested) is not int",
+     "if requested is None and (type(requested) is not int",
+     [T + "test_hardening_gaps.py"], "reconcile max_files accepted unvalidated (NaN, str, bool)"),
+    ("M-API5", PKG + "api.py", "or not 0 <= requested <= MAX_RECONCILE_FILES):",
+     "or not 0 <= requested):", [T + "test_hardening_gaps.py"],
+     "reconcile max_files has no upper bound"),
+    ("M-APP1", PKG + "app.py", "    @app.exception_handler(RequestValidationError)\n",
+     "", [T + "test_hardening_gaps.py"],
+     "validation 422 echoes unserialisable input -> 500 (unauthenticated /auth/token)"),
+    ("M-APP2", PKG + "app.py", '"msg": _safe_text(err.get("msg", ""))})',
+     '"msg": _safe_text(err.get("msg", "")), "input": err.get("input")})',
+     [T + "test_hardening_gaps.py"], "sanitised 422 still echoes the caller's input"),
+    ("M-MAN5", PKG + "manifest.py", 'raw = "|".join(_escape_field(f) for f in',
+     'raw = "|".join(str(f) for f in', [T + "test_fuzz.py::test_pair_key_fields_cannot_bleed_into_each_other"],
+     "pair_key fields bleed into each other (shared cache key)"),
+    ("M-MAN6", PKG + "manifest.py", '.replace("\\\\", "\\\\\\\\")', "",
+     [T + "test_fuzz.py::test_pair_key_fields_cannot_bleed_into_each_other"],
+     "escape character itself not escaped"),
 ]
 
 

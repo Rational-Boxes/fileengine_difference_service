@@ -249,12 +249,19 @@ def test_fuzz_pair_key_is_fixed_width_hex_and_deterministic():
         assert name.startswith(f"diff.{k}.page.") and name.endswith(".svg"), ctx("child_name", i, name)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "LATENT PRODUCT DEFECT (low severity): pair_key hashes the '|'-joined fields "
-    "without escaping, so ('a|b','c',...) and ('a','b|c',...) share one cache key. "
-    "Not reachable with core-generated uids/version ids, which contain no '|'."))
 def test_pair_key_fields_cannot_bleed_into_each_other():
     assert pair_key("a|b", "c", "d", "pdf", 1) != pair_key("a", "b|c", "d", "pdf", 1)
+    # Escaping only '|' is not enough: ('x\\', '|y') and ('x|\\', 'y') would
+    # still collide unless the escape character is itself escaped.
+    assert pair_key("x\\", "|y", "d", "pdf", 1) != pair_key("x|\\", "y", "d", "pdf", 1)
+
+
+def test_pair_key_is_unchanged_for_ids_without_separators():
+    # Escaping must not re-key diffs already stored under core-generated ids.
+    import hashlib
+    raw = "uid-1|1700000000000|1700000000001|pdf|3"
+    assert pair_key("uid-1", "1700000000000", "1700000000001", "pdf", 3) == \
+        hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 def _rand_manifest(r):
@@ -430,14 +437,6 @@ def test_fuzz_diff_endpoint_answers_a_defined_status(api_client):
                 resp.status_code == 404 and resp.json() == {"detail": "Not Found"}), where
 
 
-def _non_finite(body):
-    """The pinned 'validation error echoes an unserialisable input' class: a
-    non-finite float, or a list nested deep enough (~1000) to parse but not to
-    re-encode (RecursionError). Deeper still, the parser itself refuses (400)."""
-    return (any(tok in body for tok in ("NaN", "Infinity", "\\ud800"))
-            or body.startswith("[" * 900))
-
-
 def _deep(n):
     return "[" * n + "]" * n
 
@@ -458,7 +457,6 @@ def test_fuzz_reconcile_body_never_500s_and_never_lets_a_reader_sweep(api_client
         lambda: '{"max_files": "\\ud800"}', lambda: b"\xff\xfe".decode("latin-1"),
         lambda: json.dumps({any_string(r)[:100]: any_string(r)[:100]}),
     ]
-    known_500 = []
     for i in range(ITER):
         body = r.choice(bodies)()
         who = r.choice(["admin", "reader"])
@@ -466,11 +464,6 @@ def test_fuzz_reconcile_body_never_500s_and_never_lets_a_reader_sweep(api_client
         resp = c.post("/diff/reconcile", content=body.encode("utf-8", "surrogatepass"),
                       headers=admin if who == "admin" else reader)
         where = ctx("reconcile_api", i, who, body[:120], resp.status_code, resp.text[:200])
-        if resp.status_code == 500 and _non_finite(body):
-            # Pinned product bug (test_hardening_gaps.py::test_a_non_finite_json_body_*
-            # and ::test_reconcile_unserialisable_max_files_is_rejected); counted, not hidden.
-            known_500.append(i)
-            continue
         assert resp.status_code < 500, where
         if who == "reader":
             assert resp.status_code in (400, 403, 422), where

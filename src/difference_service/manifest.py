@@ -50,6 +50,10 @@ RENDITION_FORMAT = "diff"
 MANIFEST_SCHEMA = 1
 
 
+def _escape_field(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("|", "\\|")
+
+
 def pair_key(file_uid: str, base_version: str, target_version: str,
              plugin_name: str, plugin_version: int) -> str:
     """The §6 cache key, as a short stable string.
@@ -57,8 +61,13 @@ def pair_key(file_uid: str, base_version: str, target_version: str,
     Hashed because version identifiers are timestamps and plugin names are free
     text — concatenating them raw would produce rendition names that are long,
     and fragile against any character the storage layer treats specially."""
-    raw = "|".join([file_uid, base_version or "", target_version or "",
-                    plugin_name or "", str(plugin_version)])
+    # Each field is escaped ('\\' -> '\\\\', '|' -> '\\|') before the join, so
+    # ('a|b', 'c') and ('a', 'b|c') cannot share a key. Fields with neither
+    # character (every core-generated uid and version id) hash exactly as before,
+    # so existing stored diffs keep their keys.
+    raw = "|".join(_escape_field(f) for f in (file_uid, base_version or "",
+                                               target_version or "", plugin_name or "",
+                                               str(plugin_version)))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 

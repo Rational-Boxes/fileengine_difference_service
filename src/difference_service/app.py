@@ -45,6 +45,25 @@ from .token_store import TokenStore
 log = logging.getLogger("difference_service.app")
 
 
+def _safe_text(value, limit: int = 200) -> str:
+    """``value`` as a short string that is always JSON-encodable (lone surrogates
+    are escaped, length bounded)."""
+    text = value if isinstance(value, str) else repr(value)
+    return text[:limit].encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _json_safe_errors(errors) -> list:
+    """Validation errors reduced to ``type``/``loc``/``msg``: never the caller's
+    ``input`` or the ``ctx`` values, which may be unserialisable."""
+    out = []
+    for err in list(errors)[:20]:
+        loc = [p if isinstance(p, int) and not isinstance(p, bool) else _safe_text(p, 100)
+               for p in list(err.get("loc", ()))[:10]]
+        out.append({"type": _safe_text(err.get("type", "")), "loc": loc,
+                    "msg": _safe_text(err.get("msg", ""))})
+    return out
+
+
 def build_app(config: Config | None = None, *,
               token_store: TokenStore | None = None,
               bridge_verifier: BridgeTokenVerifier | None = None,
@@ -84,6 +103,18 @@ def build_app(config: Config | None = None, *,
             if client not in _monitor_allow:
                 return _JSONResponse({"error": "forbidden"}, status_code=403)
         return await call_next(request)
+
+    # Validation errors. FastAPI's default 422 echoes each error's ``input`` (and
+    # ``ctx``) back to the caller; a body that parsed to NaN/±Infinity, a lone
+    # surrogate or a list nested ~1000 deep cannot be re-encoded, so the 422 became
+    # a 500 -- reachable unauthenticated on POST /auth/token. Answer the same
+    # ``{"detail": [...]}`` shape with only the JSON-safe fields of each error.
+    from fastapi.exceptions import RequestValidationError
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request, exc):
+        return _JSONResponse(status_code=422,
+                             content={"detail": _json_safe_errors(exc.errors())})
 
     # Prometheus scrape endpoint. Guarded by the same allowlist as the other
     # monitoring routes (see the middleware above).
